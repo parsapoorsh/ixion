@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
-import matplotlib as mpl
 import numpy as np
 import torch
-from matplotlib.figure import Figure
 from PIL import Image
 from torch import nn
 
@@ -17,6 +14,7 @@ from checkpoint import load_checkpoint_model
 from data import build_eval_transform, display_preprocess
 from inference import circular_mean_angle, stack_rotation_views
 from model import RotationModel
+from rendering import render_rotation_grid
 from utils.image_io import open_rgb
 
 if TYPE_CHECKING:
@@ -47,10 +45,10 @@ class GradCAM:
         saved_features: list[torch.Tensor] = []
         saved_grads: list[torch.Tensor] = []
 
-        def fwd(_m: nn.Module, _inp: object, out: torch.Tensor) -> None:
+        def fwd(module: nn.Module, inp: object, out: torch.Tensor) -> None:
             saved_features.append(out)
 
-        def bwd(_m: nn.Module, _gin: object, gout: tuple[torch.Tensor, ...]) -> None:
+        def bwd(module: nn.Module, gin: object, gout: tuple[torch.Tensor, ...]) -> None:
             saved_grads.append(gout[0])
 
         fh = target_layer.register_forward_hook(fwd)
@@ -86,15 +84,15 @@ class GradCAM:
         handles: list[torch.utils.hooks.RemovableHandle] = []
 
         def make_fwd(idx: int):
-            def fwd(_m: nn.Module, _inp: object, out: torch.Tensor) -> None:
+            def fwd(module: nn.Module, inp: object, out: torch.Tensor) -> None:
                 silu_outputs[idx] = out
 
             return fwd
 
         def make_bwd(idx: int):
             def bwd(
-                _m: nn.Module,
-                _gin: object,
+                module: nn.Module,
+                gin: object,
                 gout: tuple[torch.Tensor, ...],
             ) -> tuple[torch.Tensor, ...]:
                 out = silu_outputs[idx]
@@ -132,7 +130,10 @@ class GradCAM:
             h_in, w_in = grad_np[i].shape
             cam_up = (
                 np.array(
-                    Image.fromarray((cam * 255).astype(np.uint8)).resize((w_in, h_in), Image.Resampling.BICUBIC),
+                    Image.fromarray((cam * 255).astype(np.uint8)).resize(
+                        (w_in, h_in),
+                        Image.Resampling.BICUBIC,
+                    ),
                 ).astype(np.float32)
                 / 255.0
             )
@@ -161,53 +162,6 @@ class GradCAM:
         cams, logits = self.compute(tensors)
         probs = torch.softmax(torch.tensor(logits, dtype=torch.float64), dim=0).tolist()
         return displays, probs, cams, tensors
-
-
-# ---------------------------------------------------------------------------
-# Rendering
-# ---------------------------------------------------------------------------
-
-
-def overlay_heatmap(
-    pil_img: Image.Image,
-    cam: np.ndarray,
-    alpha: float = 0.65,
-    colormap: str = "jet",
-) -> Image.Image:
-    cam = np.sqrt(cam)  # spread activation - avoids tiny concentrated hot spots
-    heatmap = mpl.colormaps[colormap](cam)[:, :, :3]
-    heatmap_pil = Image.fromarray((heatmap * 255).astype(np.uint8)).resize(pil_img.size, Image.Resampling.BICUBIC)
-    blended = np.array(pil_img, dtype=np.float32) * (1 - alpha) + np.array(heatmap_pil, dtype=np.float32) * alpha
-    return Image.fromarray(blended.clip(0, 255).astype(np.uint8))
-
-
-def render_rotation_grid(
-    displays: list[Image.Image],
-    probs: list[float],
-    heatmaps: list[np.ndarray],
-    title: str,
-    out_path: Path,
-    colormap: str = "jet",
-) -> None:
-    """Render a 2x2 rotation grid with `heatmaps[i]` overlaid on `displays[i]`."""
-    pred = int(np.argmax(probs))
-
-    fig = Figure(figsize=(10, 10))
-    axes = fig.subplots(2, 2)
-
-    for idx, (angle, heat, prob, disp) in enumerate(
-        zip(constants.ROTATIONS, heatmaps, probs, displays, strict=True)
-    ):
-        img_overlay = overlay_heatmap(disp, heat, colormap=colormap)
-        ax = axes[idx // 2, idx % 2]
-        marker = " *" if idx == pred else ""
-        ax.imshow(img_overlay)
-        ax.set_title(f"{angle}°{marker}  softmax={prob:.0%}", fontsize=11)
-        ax.axis("off")
-
-    fig.suptitle(title, fontsize=11)
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=150, bbox_inches="tight")
 
 
 def run_gradcam(args: argparse.Namespace) -> None:
