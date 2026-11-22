@@ -7,6 +7,10 @@ The model is an EfficientNet-B0 with one output neuron, `P(upright)`, trained
 with binary cross-entropy on four views of each image: one upright and three
 rotated.
 
+| ![image](./examples/orange-orange-cat.jpg) | ![image](./examples/orange-orange-cat_guidedcam.jpeg) |
+|:---:|:---:|    
+
+
 ## Performance
 
 Measured with `scripts/bench_onnx.py` on the exported 224 px four-view model:
