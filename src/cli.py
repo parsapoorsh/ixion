@@ -430,7 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         type=Path,
         default=Path("adversarial_out/adv.png"),
-        help="where to write the adversarial image (eval-resized canvas with perturbed center crop)",
+        help="where to write the adversarial image (same pixel size as --image)",
     )
     adversarial_parser.add_argument(
         "--diff",

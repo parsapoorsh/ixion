@@ -339,20 +339,152 @@ def center_crop_box(width: int, height: int, size: int) -> tuple[int, int, int, 
     return left, top, left + size, top + size
 
 
-def paste_adv_into_resized(
-    resized: Image.Image,
-    x_adv01: torch.Tensor,
-) -> Image.Image:
-    """Drop the adversarial 224 crop back into the resized canvas center.
+def crop_box_in_original(
+    orig_size: tuple[int, int],
+    resized_size: tuple[int, int],
+) -> tuple[int, int, int, int]:
+    """Map the eval center-crop rectangle from resized space back to original pixels.
 
-    Saving at the eval resize size makes a later ``Resize(232) + CenterCrop(224)``
-    recover the same pixels (short side already 232), so the attack survives
-    normal ``predict_rotations`` / browse inference.
+    ``orig_size`` / ``resized_size`` are PIL ``(width, height)``.
+    Returns ``(left, top, right, bottom)`` in original coordinates.
     """
-    out = resized.copy()
-    box = center_crop_box(out.width, out.height, constants.INPUT_SIZE)
-    out.paste(tensor01_to_pil(x_adv01), box[:2])
-    return out
+    ow, oh = orig_size
+    rw, rh = resized_size
+    left, top, right, bottom = center_crop_box(rw, rh, constants.INPUT_SIZE)
+    sx = ow / rw
+    sy = oh / rh
+    ol = int(round(left * sx))
+    ot = int(round(top * sy))
+    oright = int(round(right * sx))
+    obottom = int(round(bottom * sy))
+    ol = max(0, min(ol, ow - 1))
+    ot = max(0, min(ot, oh - 1))
+    oright = max(ol + 1, min(oright, ow))
+    obottom = max(ot + 1, min(obottom, oh))
+    return ol, ot, oright, obottom
+
+
+def upsample_delta_to_original(
+    delta_224: torch.Tensor,
+    orig_size: tuple[int, int],
+    resized_size: tuple[int, int],
+    gain: float = 1.0,
+) -> torch.Tensor:
+    """Resize the 224 residual into a full-resolution delta canvas (CxHxW, [gain]*pattern).
+
+    Only the eval center-crop region is non-zero; everywhere else stays 0 so the
+    rest of the original photo is unchanged.
+    """
+    ow, oh = orig_size
+    ol, ot, oright, obottom = crop_box_in_original(orig_size, resized_size)
+    bw = oright - ol
+    bh = obottom - ot
+    # delta_224 is CxHxW on device; build the full canvas on CPU for compositing.
+    delta_up = F.interpolate(
+        (delta_224.detach().float() * gain).unsqueeze(0).cpu(),
+        size=(bh, bw),
+        mode="bilinear",
+        align_corners=False,
+    ).squeeze(0)
+    canvas = torch.zeros(3, oh, ow, dtype=torch.float32)
+    canvas[:, ot:obottom, ol:oright] = delta_up
+    return canvas
+
+
+def apply_delta_to_original(
+    img: Image.Image,
+    delta_224: torch.Tensor,
+    resized_size: tuple[int, int],
+    gain: float = 1.0,
+) -> tuple[Image.Image, torch.Tensor]:
+    """Add the upsampled attack residual to the original image.
+
+    Returns the composited RGB image (same size as ``img``) and the full-res delta.
+    """
+    img_t = TF.to_tensor(img)  # CxHxW in [0, 1]
+    delta_full = upsample_delta_to_original(
+        delta_224,
+        orig_size=img.size,
+        resized_size=resized_size,
+        gain=gain,
+    )
+    out_t = (img_t + delta_full).clamp(0.0, 1.0)
+    # Match 8-bit file bytes.
+    out_t = quantize01(out_t)
+    delta_applied = out_t - img_t
+    return tensor01_to_pil(out_t), delta_applied
+
+
+def project_attack_to_original(
+    img: Image.Image,
+    delta_224: torch.Tensor,
+    resized_size: tuple[int, int],
+    model: nn.Module,
+    device: torch.device,
+    preprocess,
+    target_deg: int,
+    conf: float,
+    max_gain: float = 8.0,
+) -> tuple[Image.Image, torch.Tensor, dict[int, float], int, float]:
+    """Upsample the crop residual onto ``img`` and raise gain until eval reload hits.
+
+    Bilinear resize on the way back into eval softens the pattern, so a gain of 1
+    often undershoots; binary-search the smallest gain that still clears ``conf``.
+    """
+    lo = 0.0
+    hi = 1.0
+    best_img: Image.Image | None = None
+    best_delta: torch.Tensor | None = None
+    best_probs: dict[int, float] = {}
+    best_deg = -1
+    best_gain = 1.0
+
+    # Grow hi until the full-size image fools eval, or max_gain is hit.
+    while hi <= max_gain + 1e-9:
+        cand, delta_full = apply_delta_to_original(img, delta_224, resized_size, gain=hi)
+        with torch.no_grad():
+            vote = predict_rotations(model, cand, device, preprocess)
+        if _success(vote["probs"], vote["best_deg"], target_deg, conf):
+            best_img = cand
+            best_delta = delta_full
+            best_probs = vote["probs"]
+            best_deg = vote["best_deg"]
+            best_gain = hi
+            break
+        lo = hi
+        hi = min(hi * 1.5, max_gain) if hi < max_gain else max_gain + 1.0
+        if hi > max_gain and lo >= max_gain:
+            break
+        if hi == lo:
+            break
+
+    if best_img is None:
+        # Last attempt at max_gain for the error report.
+        cand, delta_full = apply_delta_to_original(img, delta_224, resized_size, gain=max_gain)
+        with torch.no_grad():
+            vote = predict_rotations(model, cand, device, preprocess)
+        return cand, delta_full, vote["probs"], vote["best_deg"], max_gain
+
+    # Binary-search the smallest working gain in [lo, best_gain].
+    lo_g = lo
+    hi_g = best_gain
+    for _ in range(12):
+        mid = 0.5 * (lo_g + hi_g)
+        cand, delta_full = apply_delta_to_original(img, delta_224, resized_size, gain=mid)
+        with torch.no_grad():
+            vote = predict_rotations(model, cand, device, preprocess)
+        if _success(vote["probs"], vote["best_deg"], target_deg, conf):
+            hi_g = mid
+            best_img = cand
+            best_delta = delta_full
+            best_probs = vote["probs"]
+            best_deg = vote["best_deg"]
+            best_gain = mid
+        else:
+            lo_g = mid
+
+    assert best_img is not None and best_delta is not None
+    return best_img, best_delta, best_probs, best_deg, best_gain
 
 
 def run_adversarial(args: argparse.Namespace) -> None:
@@ -372,8 +504,10 @@ def run_adversarial(args: argparse.Namespace) -> None:
     preprocess = build_eval_transform(mean=mean, std=std)
 
     img = open_rgb(args.image)
+    orig_size = img.size  # (W, H)
     # Same geometry as eval/infer: resize + center crop, then attack the crop.
     resized = eval_resized(img)
+    resized_size = resized.size
     crop = TF.center_crop(resized, constants.INPUT_SIZE)
     x0 = TF.to_tensor(crop).to(device)  # [0,1], 3xHxW
 
@@ -381,7 +515,9 @@ def run_adversarial(args: argparse.Namespace) -> None:
         base_vote = predict_rotations(model, img, device, preprocess)
 
     logger.info(
-        "source best_deg=%d margin=%.4f probs=%s",
+        "source size=%sx%s best_deg=%d margin=%.4f probs=%s",
+        orig_size[0],
+        orig_size[1],
         base_vote["best_deg"],
         base_vote["margin"],
         {k: round(v, 4) for k, v in base_vote["probs"].items()},
@@ -431,13 +567,31 @@ def run_adversarial(args: argparse.Namespace) -> None:
             f"p_target={probs.get(target_deg, 0.0):.4f} (need {conf:.2f})"
         )
 
-    l2 = float(delta_q.reshape(-1).norm())
-    # Save resized canvas so a later eval Resize+CenterCrop recovers the crop.
-    paste_adv_into_resized(resized, x_adv).save(out_path)
+    out_img, delta_full, probs, best_deg, gain = project_attack_to_original(
+        img,
+        delta_q,
+        resized_size=resized_size,
+        model=model,
+        device=device,
+        preprocess=preprocess,
+        target_deg=target_deg,
+        conf=conf,
+    )
+    if not _success(probs, best_deg, target_deg, conf):
+        raise SystemExit(
+            f"full-size projection failed: best_deg={best_deg} "
+            f"p_target={probs.get(target_deg, 0.0):.4f} (need {conf:.2f}); "
+            f"try a lower --confidence or higher --max-l2"
+        )
+
+    if out_img.size != orig_size:
+        raise RuntimeError(f"output size {out_img.size} != input size {orig_size}")
+
+    out_img.save(out_path)
 
     if args.diff is not None:
-        # 10x amplified absolute residual for visual inspection.
-        amp = (delta_q.abs() * 10.0).clamp(0.0, 1.0)
+        # 10x amplified absolute residual over the full original canvas.
+        amp = (delta_full.abs() * 10.0).clamp(0.0, 1.0)
         diff_path: Path = args.diff
         diff_path.parent.mkdir(parents=True, exist_ok=True)
         tensor01_to_pil(amp).save(diff_path)
@@ -451,22 +605,26 @@ def run_adversarial(args: argparse.Namespace) -> None:
             f"probs={{{', '.join(f'{k}:{v:.3f}' for k, v in saved_vote['probs'].items())}}}"
         )
 
-    n_px = float(np.prod(tuple(x0.shape)))
+    l2_full = float(delta_full.reshape(-1).norm())
+    linf_full = float(delta_full.abs().max())
     logger.info(
-        "wrote adversarial image -> %s  "
+        "wrote adversarial image -> %s  size=%sx%s  "
         "target=%d best_deg=%d p_target=%.4f  "
-        "L2=%.4f L2/sqrt(N)=%.5f Linf=%.4f reload_p=%.4f",
+        "crop_L2=%.4f full_L2=%.4f Linf=%.4f gain=%.3f",
         out_path,
+        orig_size[0],
+        orig_size[1],
         target_deg,
         saved_vote["best_deg"],
         saved_vote["probs"][target_deg],
-        l2,
-        l2 / (n_px**0.5),
-        float(delta_q.abs().max()),
-        saved_vote["probs"][target_deg],
+        float(delta_q.reshape(-1).norm()),
+        l2_full,
+        linf_full,
+        gain,
     )
     print(
         f"ok target={target_deg} best_deg={saved_vote['best_deg']} "
-        f"p={saved_vote['probs'][target_deg]:.4f} L2={l2:.4f} "
-        f"Linf={float(delta_q.abs().max()):.4f} -> {out_path}"
+        f"p={saved_vote['probs'][target_deg]:.4f} "
+        f"size={orig_size[0]}x{orig_size[1]} "
+        f"L2={l2_full:.4f} Linf={linf_full:.4f} gain={gain:.3f} -> {out_path}"
     )
