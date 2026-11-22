@@ -11,7 +11,6 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -22,8 +21,9 @@ from torchvision.transforms import functional as TF
 import constants
 from checkpoint import load_checkpoint_model
 from data import build_eval_transform
-from gradcam import GradCAM, render_rotation_grid
+from gradcam import GradCAM
 from inference import circular_mean_angle, predict_rotations, stack_rotation_views
+from rendering import render_rotation_grid
 from utils.image_io import open_rgb
 
 if TYPE_CHECKING:
@@ -439,41 +439,40 @@ def run_adversarial(args: argparse.Namespace) -> None:
             f"probs={{{', '.join(f'{k}:{v:.3f}' for k, v in saved_vote['probs'].items())}}}"
         )
 
-    # GradCAM of source vs adversarial (four-view grids) + |CAM| diff grid.
+    # Guided GradCAM of source vs adversarial + |guided| diff grid.
     cam = GradCAM(model, device, mean, std)
     orig_displays, orig_probs, orig_cams, orig_tensors = cam.rotations(img)
     adv_displays, adv_probs, adv_cams, adv_tensors = cam.rotations(out_img)
-    del orig_tensors, adv_tensors
+    orig_guided = cam.guided(orig_tensors, orig_cams)
+    adv_guided = cam.guided(adv_tensors, adv_cams)
 
     orig_angle = circular_mean_angle(orig_probs)
     adv_angle = circular_mean_angle(adv_probs)
-    gc_orig = out_path.parent / f"{out_path.stem}_gradcam_orig.png"
-    gc_adv = out_path.parent / f"{out_path.stem}_gradcam_adv.png"
-    gc_diff = out_path.parent / f"{out_path.stem}_gradcam_diff.png"
+    gc_orig = out_path.parent / f"{out_path.stem}_guidedcam_orig.png"
+    gc_adv = out_path.parent / f"{out_path.stem}_guidedcam_adv.png"
+    gc_diff = out_path.parent / f"{out_path.stem}_guidedcam_diff.png"
 
     render_rotation_grid(
         orig_displays,
         orig_probs,
-        orig_cams,
-        f"original  circular_mean={orig_angle:.1f}°",
+        orig_guided,
+        f"original guided  circular_mean={orig_angle:.1f}°",
         gc_orig,
-        colormap="jet",
+        colormap="inferno",
     )
-    plt.close("all")
     render_rotation_grid(
         adv_displays,
         adv_probs,
-        adv_cams,
-        f"adversarial  circular_mean={adv_angle:.1f}°",
+        adv_guided,
+        f"adversarial guided  circular_mean={adv_angle:.1f}°",
         gc_adv,
-        colormap="jet",
+        colormap="inferno",
     )
-    plt.close("all")
 
-    # Per-view |cam_orig - cam_adv|, normalized per cell; overlaid on adv crop.
+    # Per-view |guided_orig - guided_adv|, normalized per cell; overlaid on adv crop.
     diff_cams: list[np.ndarray] = []
-    for cam_o, cam_a in zip(orig_cams, adv_cams, strict=True):
-        diff = np.abs(cam_o.astype(np.float32) - cam_a.astype(np.float32))
+    for map_o, map_a in zip(orig_guided, adv_guided, strict=True):
+        diff = np.abs(map_o.astype(np.float32) - map_a.astype(np.float32))
         peak = float(diff.max())
         if peak > 0:
             diff = diff / peak
@@ -483,15 +482,14 @@ def run_adversarial(args: argparse.Namespace) -> None:
         adv_probs,
         diff_cams,
         (
-            f"|gradcam orig − adv|  "
+            f"|guided orig − adv|  "
             f"(adv probs; orig angle={orig_angle:.1f}° adv={adv_angle:.1f}°)"
         ),
         gc_diff,
         colormap="inferno",
     )
-    plt.close("all")
     logger.info(
-        "gradcam orig=%s adv=%s diff=%s  (orig_angle=%.1f adv_angle=%.1f)",
+        "guidedcam orig=%s adv=%s diff=%s  (orig_angle=%.1f adv_angle=%.1f)",
         gc_orig,
         gc_adv,
         gc_diff,
@@ -522,6 +520,6 @@ def run_adversarial(args: argparse.Namespace) -> None:
         f"size={orig_size[0]}x{orig_size[1]} "
         f"L2={l2_full:.4f} Linf={linf_full:.4f} gain={gain:.3f} -> {out_path}"
     )
-    print(f"gradcam orig={gc_orig}")
-    print(f"gradcam adv={gc_adv}")
-    print(f"gradcam diff={gc_diff}")
+    print(f"guidedcam orig={gc_orig}")
+    print(f"guidedcam adv={gc_adv}")
+    print(f"guidedcam diff={gc_diff}")
