@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -21,7 +22,8 @@ from torchvision.transforms import functional as TF
 import constants
 from checkpoint import load_checkpoint_model
 from data import build_eval_transform
-from inference import predict_rotations, stack_rotation_views
+from gradcam import GradCAM, render_rotation_grid
+from inference import circular_mean_angle, predict_rotations, stack_rotation_views
 from utils.image_io import open_rgb
 
 if TYPE_CHECKING:
@@ -424,10 +426,10 @@ def run_adversarial(args: argparse.Namespace) -> None:
 
     if args.diff is not None:
         amp = (delta_full.abs() * 10.0).clamp(0.0, 1.0)
-        diff_path: Path = args.diff
-        diff_path.parent.mkdir(parents=True, exist_ok=True)
-        tensor01_to_pil(amp).save(diff_path)
-        logger.info("wrote amplified |delta|x10 -> %s", diff_path)
+        pixel_diff_path: Path = args.diff
+        pixel_diff_path.parent.mkdir(parents=True, exist_ok=True)
+        tensor01_to_pil(amp).save(pixel_diff_path)
+        logger.info("wrote amplified |delta|x10 -> %s", pixel_diff_path)
 
     with torch.no_grad():
         saved_vote = predict_rotations(model, open_rgb(out_path), device, preprocess)
@@ -436,6 +438,66 @@ def run_adversarial(args: argparse.Namespace) -> None:
             f"saved image failed eval reload: best_deg={saved_vote['best_deg']} "
             f"probs={{{', '.join(f'{k}:{v:.3f}' for k, v in saved_vote['probs'].items())}}}"
         )
+
+    # GradCAM of source vs adversarial (four-view grids) + |CAM| diff grid.
+    cam = GradCAM(model, device, mean, std)
+    orig_displays, orig_probs, orig_cams, orig_tensors = cam.rotations(img)
+    adv_displays, adv_probs, adv_cams, adv_tensors = cam.rotations(out_img)
+    del orig_tensors, adv_tensors
+
+    orig_angle = circular_mean_angle(orig_probs)
+    adv_angle = circular_mean_angle(adv_probs)
+    gc_orig = out_path.parent / f"{out_path.stem}_gradcam_orig.png"
+    gc_adv = out_path.parent / f"{out_path.stem}_gradcam_adv.png"
+    gc_diff = out_path.parent / f"{out_path.stem}_gradcam_diff.png"
+
+    render_rotation_grid(
+        orig_displays,
+        orig_probs,
+        orig_cams,
+        f"original  circular_mean={orig_angle:.1f}°",
+        gc_orig,
+        colormap="jet",
+    )
+    plt.close("all")
+    render_rotation_grid(
+        adv_displays,
+        adv_probs,
+        adv_cams,
+        f"adversarial  circular_mean={adv_angle:.1f}°",
+        gc_adv,
+        colormap="jet",
+    )
+    plt.close("all")
+
+    # Per-view |cam_orig - cam_adv|, normalized per cell; overlaid on adv crop.
+    diff_cams: list[np.ndarray] = []
+    for cam_o, cam_a in zip(orig_cams, adv_cams, strict=True):
+        diff = np.abs(cam_o.astype(np.float32) - cam_a.astype(np.float32))
+        peak = float(diff.max())
+        if peak > 0:
+            diff = diff / peak
+        diff_cams.append(diff)
+    render_rotation_grid(
+        adv_displays,
+        adv_probs,
+        diff_cams,
+        (
+            f"|gradcam orig − adv|  "
+            f"(adv probs; orig angle={orig_angle:.1f}° adv={adv_angle:.1f}°)"
+        ),
+        gc_diff,
+        colormap="inferno",
+    )
+    plt.close("all")
+    logger.info(
+        "gradcam orig=%s adv=%s diff=%s  (orig_angle=%.1f adv_angle=%.1f)",
+        gc_orig,
+        gc_adv,
+        gc_diff,
+        orig_angle,
+        adv_angle,
+    )
 
     l2_full = float(delta_full.reshape(-1).norm())
     linf_full = float(delta_full.abs().max())
@@ -460,3 +522,6 @@ def run_adversarial(args: argparse.Namespace) -> None:
         f"size={orig_size[0]}x{orig_size[1]} "
         f"L2={l2_full:.4f} Linf={linf_full:.4f} gain={gain:.3f} -> {out_path}"
     )
+    print(f"gradcam orig={gc_orig}")
+    print(f"gradcam adv={gc_adv}")
+    print(f"gradcam diff={gc_diff}")
