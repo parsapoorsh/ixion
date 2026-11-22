@@ -39,7 +39,8 @@ src/
   training.py    — SAM training loop, LR schedule, compile check, run_train
   validation.py  — group-4 validation and run_validate
   dfr.py         — DFR head retraining and run_dfr
-  gradcam.py     — GradCAM / guided-GradCAM rendering and run_gradcam
+  gradcam.py     — GradCAM / guided-GradCAM computation and run_gradcam
+  rendering.py   — matplotlib heatmap overlays and rotation-grid figures
   browse.py      — tkinter browser worker and run_browse
   export.py      — ONNX export and run_export
   adversarial.py — minimal-L2 four-view rotation attack and run_adversarial
