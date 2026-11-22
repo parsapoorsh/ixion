@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+import adversarial
 import browse
 import constants
 import dfr
@@ -25,6 +26,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], None]] = {
     "gradcam": gradcam.run_gradcam,
     "dfr": dfr.run_dfr,
     "export": export.run_export,
+    "adversarial": adversarial.run_adversarial,
 }
 
 

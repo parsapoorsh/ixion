@@ -2,15 +2,16 @@
 """Command-line entry point for the rotation detector.
 
 Subcommands:
-    train     full training run
-    finetune  short ImageNet fine-tune preset
-    validate  evaluate a checkpoint on the val split
-    browse    tkinter browser over a directory of photos
-    gradcam   GradCAM visualisation for a few images
-    dfr       retrain the head on frozen features
-    export    export a checkpoint to ONNX
+    train         full training run
+    finetune      short ImageNet fine-tune preset
+    validate      evaluate a checkpoint on the val split
+    browse        tkinter browser over a directory of photos
+    gradcam       GradCAM visualisation for a few images
+    dfr           retrain the head on frozen features
+    export        export a checkpoint to ONNX
+    adversarial   minimal-perturbation rotation attack on one image
 
-This module only parses arguments; the subcommand bodies live in ``core``,
+This module only parses arguments; the subcommand bodies live in ``dispatch``,
 which is imported after parsing so ``cli.py --help`` never loads torch.
 """
 
@@ -215,7 +216,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{train,finetune,validate,browse,gradcam,dfr,export}",
+        metavar="{train,finetune,validate,browse,gradcam,dfr,export,adversarial}",
     )
 
     train_parser = subparsers.add_parser(
@@ -394,6 +395,77 @@ def build_parser() -> argparse.ArgumentParser:
         "--verify",
         action="store_true",
         help="compare torch vs onnxruntime on a dummy batch after export",
+    )
+
+    adversarial_parser = subparsers.add_parser(
+        "adversarial",
+        help="minimal-perturbation attack toward a target rotation",
+        description=(
+            "Perturb one image's eval crop as little as possible until the "
+            "model ranks --rotation highest at or above --confidence."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    add_checkpoint_args(adversarial_parser)
+    adversarial_parser.add_argument(
+        "--image",
+        type=Path,
+        required=True,
+        help="source image to attack",
+    )
+    adversarial_parser.add_argument(
+        "--rotation",
+        type=int,
+        required=True,
+        choices=list(constants.ROTATIONS),
+        help="target best_deg the model should report (0/90/180/270)",
+    )
+    adversarial_parser.add_argument(
+        "--confidence",
+        type=float,
+        required=True,
+        help="minimum target-view softmax probability in percent (0-100]",
+    )
+    adversarial_parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("adversarial_out/adv.png"),
+        help="where to write the adversarial image (eval-resized canvas with perturbed center crop)",
+    )
+    adversarial_parser.add_argument(
+        "--diff",
+        type=Path,
+        default=None,
+        help="optional path for a 10x-amplified |delta| visualization",
+    )
+    add_optional_device(adversarial_parser)
+    adversarial_parser.add_argument(
+        "--max-l2",
+        type=float,
+        default=8.0,
+        dest="max_l2",
+        help="upper bound on total L2 of the perturbation during search",
+    )
+    adversarial_parser.add_argument(
+        "--pgd-steps",
+        type=int,
+        default=60,
+        dest="pgd_steps",
+        help="PGD iterations per binary-search trial",
+    )
+    adversarial_parser.add_argument(
+        "--refine-steps",
+        type=int,
+        default=200,
+        dest="refine_steps",
+        help="Adam refinement steps that shrink a successful delta",
+    )
+    adversarial_parser.add_argument(
+        "--bin-iters",
+        type=int,
+        default=14,
+        dest="bin_iters",
+        help="binary-search iterations on the L2 radius",
     )
 
     return parser
