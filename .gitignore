@@ -173,3 +173,4 @@ examples/
 *.pt
 
 /examples
+/adversarial_out
