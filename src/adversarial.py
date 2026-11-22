@@ -90,6 +90,17 @@ def _project_l2(delta: torch.Tensor, eps: float) -> torch.Tensor:
     return delta
 
 
+def quantize01(x01: torch.Tensor) -> torch.Tensor:
+    """Simulate 8-bit PNG round-trip on a [0, 1] tensor."""
+    return x01.clamp(0.0, 1.0).mul(255.0).round().div(255.0)
+
+
+def quantize01_ste(x01: torch.Tensor) -> torch.Tensor:
+    """8-bit quantize with straight-through gradient for the continuous input."""
+    q = quantize01(x01)
+    return x01 + (q - x01).detach()
+
+
 def pgd_l2(
     x0: torch.Tensor,
     model: nn.Module,
@@ -101,12 +112,13 @@ def pgd_l2(
     steps: int,
     step_size: float,
 ) -> tuple[bool, torch.Tensor, dict[int, float], int]:
-    """L2-bounded PGD that pushes the target rotation above ``conf``."""
+    """L2-bounded PGD that pushes the target rotation above ``conf`` after 8-bit quantize."""
+    target_deg = constants.ROTATIONS[target_idx]
     if eps <= 0:
         with torch.no_grad():
-            logits = four_view_logits(x0, model, mean, std)
+            logits = four_view_logits(quantize01(x0), model, mean, std)
             probs, best_deg, _ = _vote_from_logits(logits)
-        return _success(probs, best_deg, constants.ROTATIONS[target_idx], conf), torch.zeros_like(x0), probs, best_deg
+        return _success(probs, best_deg, target_deg, conf), torch.zeros_like(x0), probs, best_deg
 
     # Start with a tiny random step so the first gradient is not stuck at 0.
     delta = torch.randn_like(x0)
@@ -120,7 +132,7 @@ def pgd_l2(
 
     for _ in range(steps):
         delta = delta.detach().requires_grad_(True)
-        x_adv = (x0 + delta).clamp(0.0, 1.0)
+        x_adv = quantize01_ste((x0 + delta).clamp(0.0, 1.0))
         logits = four_view_logits(x_adv, model, mean, std)
         # Softmax cross-entropy toward the target view (maximize its mass).
         loss = F.cross_entropy(logits.unsqueeze(0), torch.tensor([target_idx], device=logits.device))
@@ -136,14 +148,17 @@ def pgd_l2(
             delta = _project_l2(delta, eps)
             delta = (x0 + delta).clamp(0.0, 1.0) - x0
 
-            logits_eval = four_view_logits(x0 + delta, model, mean, std)
+            x_q = quantize01(x0 + delta)
+            logits_eval = four_view_logits(x_q, model, mean, std)
             probs, best_deg, _ = _vote_from_logits(logits_eval)
-            if _success(probs, best_deg, constants.ROTATIONS[target_idx], conf):
+            # Store the post-quantize residual so saved PNGs match what we scored.
+            scored_delta = x_q - x0
+            if _success(probs, best_deg, target_deg, conf):
                 hit = True
-                best_delta = delta.detach().clone()
+                best_delta = scored_delta.detach().clone()
                 best_probs = probs
                 break
-            best_delta = delta.detach().clone()
+            best_delta = scored_delta.detach().clone()
             best_probs = probs
 
     return hit, best_delta, best_probs, best_deg
@@ -160,7 +175,7 @@ def refine_l2(
     steps: int,
     lr: float,
 ) -> torch.Tensor:
-    """Shrink a successful perturbation while keeping the confidence constraint."""
+    """Shrink a successful perturbation while keeping the quantized confidence constraint."""
     target_deg = constants.ROTATIONS[target_idx]
     work = delta.detach().clone().requires_grad_(True)
     opt = torch.optim.Adam([work], lr=lr)
@@ -169,12 +184,10 @@ def refine_l2(
 
     for _ in range(steps):
         opt.zero_grad()
-        x_adv = (x0 + work).clamp(0.0, 1.0)
-        # Keep delta consistent with the clamped image.
+        x_adv = quantize01_ste((x0 + work).clamp(0.0, 1.0))
         effective = x_adv - x0
         logits = four_view_logits(x_adv, model, mean, std)
-        probs_t = logits.float().softmax(dim=0)
-        p_t = probs_t[target_idx]
+        p_t = logits.float().softmax(dim=0)[target_idx]
         # Hinge on confidence + light CE so argmax stays on target.
         loss = (
             effective.reshape(-1).pow(2).sum()
@@ -188,9 +201,9 @@ def refine_l2(
         opt.step()
         with torch.no_grad():
             work.clamp_(-1.0, 1.0)
-            x_clamp = (x0 + work).clamp(0.0, 1.0)
-            work.copy_(x_clamp - x0)
-            logits_eval = four_view_logits(x_clamp, model, mean, std)
+            x_q = quantize01((x0 + work).clamp(0.0, 1.0))
+            work.copy_(x_q - x0)
+            logits_eval = four_view_logits(x_q, model, mean, std)
             probs, best_deg, _ = _vote_from_logits(logits_eval)
             if _success(probs, best_deg, target_deg, conf):
                 n = float(work.reshape(-1).norm())
@@ -213,7 +226,7 @@ def minimal_l2_attack(
     refine_steps: int = 200,
     bin_iters: int = 14,
 ) -> tuple[bool, torch.Tensor, dict[int, float], int, float]:
-    """Binary-search the smallest L2 radius that reaches the target vote."""
+    """Binary-search the smallest L2 radius that reaches the target vote after quantize."""
     target_idx = constants.ROTATIONS.index(target_deg)
     # Pixel L2 on a 3*224*224 tensor: eps is absolute L2, not per-pixel.
     lo = 0.0
@@ -241,7 +254,7 @@ def minimal_l2_attack(
     best_delta = delta
     best_probs = probs
     best_deg = deg
-    hi = float(delta.reshape(-1).norm())
+    hi = max(float(delta.reshape(-1).norm()), 1e-6)
 
     for _ in range(bin_iters):
         mid = 0.5 * (lo + hi)
@@ -258,7 +271,7 @@ def minimal_l2_attack(
             step_size=step,
         )
         if ok:
-            hi = float(delta.reshape(-1).norm())
+            hi = max(float(delta.reshape(-1).norm()), 1e-6)
             best_delta = delta
             best_probs = probs
             best_deg = deg
@@ -278,10 +291,11 @@ def minimal_l2_attack(
         lr=1e-2,
     )
     with torch.no_grad():
-        logits = four_view_logits((x0 + refined).clamp(0.0, 1.0), model, mean, std)
+        x_q = quantize01((x0 + refined).clamp(0.0, 1.0))
+        logits = four_view_logits(x_q, model, mean, std)
         probs, deg, _ = _vote_from_logits(logits)
         if _success(probs, deg, target_deg, conf):
-            best_delta = refined
+            best_delta = x_q - x0
             best_probs = probs
             best_deg = deg
 
@@ -312,11 +326,6 @@ def tensor01_to_pil(x01: torch.Tensor) -> Image.Image:
         .numpy()
     )
     return Image.fromarray(arr, mode="RGB")
-
-
-def quantize01(x01: torch.Tensor) -> torch.Tensor:
-    """Simulate 8-bit PNG round-trip on a [0, 1] tensor."""
-    return x01.clamp(0.0, 1.0).mul(255.0).round().div(255.0)
 
 
 def eval_resized(img: Image.Image) -> Image.Image:
@@ -384,8 +393,8 @@ def run_adversarial(args: argparse.Namespace) -> None:
             f"(p={base_vote['probs'][target_deg]:.4f}); pick a different --rotation"
         )
 
-    # Aim slightly above the requested confidence so 8-bit quantization still clears it.
-    attack_conf = min(0.999, conf + 0.03)
+    # Search scores the 8-bit image directly; small headroom covers PNG reload noise.
+    attack_conf = min(0.999, conf + 0.02)
 
     ok, delta, probs, best_deg, l2 = minimal_l2_attack(
         x0,
@@ -399,6 +408,9 @@ def run_adversarial(args: argparse.Namespace) -> None:
         refine_steps=int(args.refine_steps),
         bin_iters=int(args.bin_iters),
     )
+
+    out_path: Path = args.out
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if not ok:
         raise SystemExit(
@@ -414,32 +426,12 @@ def run_adversarial(args: argparse.Namespace) -> None:
         probs, best_deg, _ = _vote_from_logits(logits_q)
 
     if not _success(probs, best_deg, target_deg, conf):
-        # One more refine pass under quantized evaluation pressure.
-        refined = refine_l2(
-            x0,
-            delta_q,
-            model,
-            mean_t,
-            std_t,
-            target_idx=constants.ROTATIONS.index(target_deg),
-            conf=attack_conf,
-            steps=int(args.refine_steps),
-            lr=5e-3,
+        raise SystemExit(
+            f"attack missed after 8-bit quantize: best_deg={best_deg} "
+            f"p_target={probs.get(target_deg, 0.0):.4f} (need {conf:.2f})"
         )
-        x_adv = quantize01(x0 + refined)
-        delta_q = x_adv - x0
-        with torch.no_grad():
-            logits_q = four_view_logits(x_adv, model, mean_t, std_t)
-            probs, best_deg, _ = _vote_from_logits(logits_q)
-        if not _success(probs, best_deg, target_deg, conf):
-            raise SystemExit(
-                f"attack collapsed after 8-bit quantize: best_deg={best_deg} "
-                f"p_target={probs.get(target_deg, 0.0):.4f} (need {conf:.2f})"
-            )
 
     l2 = float(delta_q.reshape(-1).norm())
-    out_path: Path = args.out
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     # Save resized canvas so a later eval Resize+CenterCrop recovers the crop.
     paste_adv_into_resized(resized, x_adv).save(out_path)
 
