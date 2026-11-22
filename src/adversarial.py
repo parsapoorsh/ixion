@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-def _mean_std_tensors(
+def mean_std_tensors(
     mean: tuple[float, float, float],
     std: tuple[float, float, float],
     device: torch.device,
@@ -41,7 +41,7 @@ def _mean_std_tensors(
     return mean_t, std_t
 
 
-def _normalize(
+def normalize_image(
     x01: torch.Tensor,
     mean: torch.Tensor,
     std: torch.Tensor,
@@ -56,12 +56,12 @@ def four_view_logits(
     std: torch.Tensor,
 ) -> torch.Tensor:
     """Score four tensor rotations; returns shape (4,) logits (P upright each)."""
-    base = _normalize(x01, mean, std)
+    base = normalize_image(x01, mean, std)
     batch = stack_rotation_views(base, x01.device)
     return model(batch)
 
 
-def _vote_from_logits(logits: torch.Tensor) -> tuple[dict[int, float], int, float]:
+def vote_from_logits(logits: torch.Tensor) -> tuple[dict[int, float], int, float]:
     probs = logits.float().softmax(dim=0).detach().cpu().numpy()
     order = np.argsort(probs)
     top1_i = int(order[-1])
@@ -73,7 +73,7 @@ def _vote_from_logits(logits: torch.Tensor) -> tuple[dict[int, float], int, floa
     )
 
 
-def _success(
+def attack_hit(
     probs: dict[int, float],
     best_deg: int,
     target_deg: int,
@@ -82,7 +82,7 @@ def _success(
     return best_deg == target_deg and probs[target_deg] >= conf
 
 
-def _project_l2(delta: torch.Tensor, eps: float) -> torch.Tensor:
+def project_l2(delta: torch.Tensor, eps: float) -> torch.Tensor:
     flat = delta.reshape(-1)
     norm = flat.norm()
     if float(norm) > eps > 0:
@@ -117,12 +117,12 @@ def pgd_l2(
     if eps <= 0:
         with torch.no_grad():
             logits = four_view_logits(quantize01(x0), model, mean, std)
-            probs, best_deg, _ = _vote_from_logits(logits)
-        return _success(probs, best_deg, target_deg, conf), torch.zeros_like(x0), probs, best_deg
+            probs, best_deg, _ = vote_from_logits(logits)
+        return attack_hit(probs, best_deg, target_deg, conf), torch.zeros_like(x0), probs, best_deg
 
     # Start with a tiny random step so the first gradient is not stuck at 0.
     delta = torch.randn_like(x0)
-    delta = _project_l2(delta, min(eps, 1e-3))
+    delta = project_l2(delta, min(eps, 1e-3))
     delta = (x0 + delta).clamp(0.0, 1.0) - x0
 
     best_delta = delta.detach().clone()
@@ -145,15 +145,15 @@ def pgd_l2(
         grad_norm = grad_flat.norm().clamp(min=1e-12)
         with torch.no_grad():
             delta = delta - step_size * (grad / grad_norm)
-            delta = _project_l2(delta, eps)
+            delta = project_l2(delta, eps)
             delta = (x0 + delta).clamp(0.0, 1.0) - x0
 
             x_q = quantize01(x0 + delta)
             logits_eval = four_view_logits(x_q, model, mean, std)
-            probs, best_deg, _ = _vote_from_logits(logits_eval)
+            probs, best_deg, _ = vote_from_logits(logits_eval)
             # Store the post-quantize residual so saved PNGs match what we scored.
             scored_delta = x_q - x0
-            if _success(probs, best_deg, target_deg, conf):
+            if attack_hit(probs, best_deg, target_deg, conf):
                 hit = True
                 best_delta = scored_delta.detach().clone()
                 best_probs = probs
@@ -204,8 +204,8 @@ def refine_l2(
             x_q = quantize01((x0 + work).clamp(0.0, 1.0))
             work.copy_(x_q - x0)
             logits_eval = four_view_logits(x_q, model, mean, std)
-            probs, best_deg, _ = _vote_from_logits(logits_eval)
-            if _success(probs, best_deg, target_deg, conf):
+            probs, best_deg, _ = vote_from_logits(logits_eval)
+            if attack_hit(probs, best_deg, target_deg, conf):
                 n = float(work.reshape(-1).norm())
                 if n < best_norm:
                     best_norm = n
@@ -293,8 +293,8 @@ def minimal_l2_attack(
     with torch.no_grad():
         x_q = quantize01((x0 + refined).clamp(0.0, 1.0))
         logits = four_view_logits(x_q, model, mean, std)
-        probs, deg, _ = _vote_from_logits(logits)
-        if _success(probs, deg, target_deg, conf):
+        probs, deg, _ = vote_from_logits(logits)
+        if attack_hit(probs, deg, target_deg, conf):
             best_delta = x_q - x0
             best_probs = probs
             best_deg = deg
@@ -444,7 +444,7 @@ def project_attack_to_original(
         cand, delta_full = apply_delta_to_original(img, delta_224, resized_size, gain=hi)
         with torch.no_grad():
             vote = predict_rotations(model, cand, device, preprocess)
-        if _success(vote["probs"], vote["best_deg"], target_deg, conf):
+        if attack_hit(vote["probs"], vote["best_deg"], target_deg, conf):
             best_img = cand
             best_delta = delta_full
             best_probs = vote["probs"]
@@ -473,7 +473,7 @@ def project_attack_to_original(
         cand, delta_full = apply_delta_to_original(img, delta_224, resized_size, gain=mid)
         with torch.no_grad():
             vote = predict_rotations(model, cand, device, preprocess)
-        if _success(vote["probs"], vote["best_deg"], target_deg, conf):
+        if attack_hit(vote["probs"], vote["best_deg"], target_deg, conf):
             hi_g = mid
             best_img = cand
             best_delta = delta_full
@@ -500,7 +500,7 @@ def run_adversarial(args: argparse.Namespace) -> None:
         weights=args.weights,
     )
     mean, std = mean_std
-    mean_t, std_t = _mean_std_tensors(mean, std, device)
+    mean_t, std_t = mean_std_tensors(mean, std, device)
     preprocess = build_eval_transform(mean=mean, std=std)
 
     img = open_rgb(args.image)
@@ -559,9 +559,9 @@ def run_adversarial(args: argparse.Namespace) -> None:
     delta_q = x_adv - x0
     with torch.no_grad():
         logits_q = four_view_logits(x_adv, model, mean_t, std_t)
-        probs, best_deg, _ = _vote_from_logits(logits_q)
+        probs, best_deg, _ = vote_from_logits(logits_q)
 
-    if not _success(probs, best_deg, target_deg, conf):
+    if not attack_hit(probs, best_deg, target_deg, conf):
         raise SystemExit(
             f"attack missed after 8-bit quantize: best_deg={best_deg} "
             f"p_target={probs.get(target_deg, 0.0):.4f} (need {conf:.2f})"
@@ -577,7 +577,7 @@ def run_adversarial(args: argparse.Namespace) -> None:
         target_deg=target_deg,
         conf=conf,
     )
-    if not _success(probs, best_deg, target_deg, conf):
+    if not attack_hit(probs, best_deg, target_deg, conf):
         raise SystemExit(
             f"full-size projection failed: best_deg={best_deg} "
             f"p_target={probs.get(target_deg, 0.0):.4f} (need {conf:.2f}); "
@@ -599,7 +599,7 @@ def run_adversarial(args: argparse.Namespace) -> None:
 
     with torch.no_grad():
         saved_vote = predict_rotations(model, open_rgb(out_path), device, preprocess)
-    if not _success(saved_vote["probs"], saved_vote["best_deg"], target_deg, conf):
+    if not attack_hit(saved_vote["probs"], saved_vote["best_deg"], target_deg, conf):
         raise SystemExit(
             f"saved image failed eval reload: best_deg={saved_vote['best_deg']} "
             f"probs={{{', '.join(f'{k}:{v:.3f}' for k, v in saved_vote['probs'].items())}}}"
