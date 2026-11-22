@@ -28,8 +28,8 @@ train loop (would multiply step cost); ranking is eval/infer only.
 ```
 src/
   cli.py         — argument parser for `train` / `finetune` / `validate` /
-                   `browse` / `gradcam` / `dfr` / `export`; imports dispatch
-                   only after parsing so `--help` stays torch-free
+                   `browse` / `gradcam` / `dfr` / `export` / `adversarial`;
+                   imports dispatch only after parsing so `--help` stays torch-free
   dispatch.py    — command -> run_* handler table and logging setup
   stats.py       — dataset mean/std computation with JSON caching
   data.py        — transform factories, RotationPairDataset, build_dataset,
@@ -42,6 +42,7 @@ src/
   gradcam.py     — GradCAM / guided-GradCAM rendering and run_gradcam
   browse.py      — tkinter browser worker and run_browse
   export.py      — ONNX export and run_export
+  adversarial.py — minimal-L2 four-view rotation attack and run_adversarial
   constants.py   — paths, sizes, rotation list; no imports from config so models can depend on it safely
   config.py      — DatasetSpec + build_dataset_specs(root) for the ImageNet+COCO layout
   model/
